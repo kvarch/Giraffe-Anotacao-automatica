@@ -862,6 +862,9 @@ main {
         <button id="btnDiagUndo" class="btn-ghost" title="Procura no SDK funções de controle do histórico (transações, agrupamento, escrita silenciosa)" aria-label="Sondar API de histórico">
           Sondar Histórico
         </button>
+        <button id="btnDiagBlock" class="btn-ghost" title="Selecione um edifício feito com blocos e clique: mostra como o Giraffe descreve o bloco e a repetição" aria-label="Diagnosticar bloco selecionado">
+          Diag. Bloco
+        </button>
       </div>
 
       <hr class="kv-divider" />
@@ -917,7 +920,7 @@ main {
 
 <!-- ===================== FOOTER ===================== -->
 <footer class="app-footer">
-  Beta V66 · © 2026 Königsberger Vannucchi
+  Beta V67 · © 2026 Königsberger Vannucchi
 </footer>
 
 <script type="module">
@@ -3609,6 +3612,85 @@ $('btnFreeApply').onclick = async () => {
   } finally {
     releaseSelfWriting();
   }
+};
+
+
+/* =========================================================
+   DIAGNÓSTICO DE BLOCOS
+   Edifícios montados com blocos de pavimento tipo saem com cotas e
+   alturas de UM bloco só. Antes de corrigir, é preciso ver como o
+   Giraffe descreve a instância, a definição e a repetição — a
+   documentação não detalha isso. Esta ferramenta despeja no log:
+     • as properties brutas da seleção e as chaves ligadas a bloco;
+     • o que a cadeia avaliada (a mesma dos rótulos) devolve;
+     • o resultado de evaluateFeatures sobre a instância — se ele
+       "explodir" o bloco em pavimentos, é aí que está a soma;
+     • a definição do bloco via getBlock, com as features internas.
+   ========================================================= */
+function diagPick(q) {
+  const K = ['levels', 'floorToFloor', 'height', 'baseHeight', 'stackOrder', 'usage',
+             '_height', '_baseHeight', '_topHeight', 'blockId', 'repeat', 'count'];
+  return K.filter((n) => q && q[n] !== undefined).map((n) => `${n}=${q[n]}`).join(' ') || '(sem chaves de altura)';
+}
+
+function diagDump(label, obj) {
+  try {
+    const s = JSON.stringify(obj, (k, v) => (k === 'coordinates' ? '[…]' : v));
+    log(`${label}: ${s.length > 1400 ? s.slice(0, 1400) + ' …[truncado]' : s}`);
+  } catch (e) { log(`${label}: [não serializável]`); }
+}
+
+$('btnDiagBlock').onclick = async () => {
+  log('══════ DIAGNÓSTICO DE BLOCO ══════');
+  const feats = await readSelection();
+  if (!feats.length) { log('Selecione no mapa o edifício feito com blocos.', true); return; }
+  const f = feats[0];
+  const p = f.properties || {};
+  const id = f.id || p.id;
+
+  log(`seleção: ${feats.length} feature(s) | 1ª: ${f.geometry?.type || '—'} | id ${id || '—'}`);
+  diagDump('properties da seleção', p);
+
+  const blockKeys = Object.keys(p).filter((k) => /block|instance|defin|repeat|count|copies|array|group|level/i.test(k));
+  diagDump('chaves ligadas a bloco/repetição', Object.fromEntries(blockKeys.map((k) => [k, p[k]])));
+
+  // A mesma cadeia que gera os rótulos
+  try {
+    const [ev] = await resolveInfoSources([f]);
+    log(`cadeia dos rótulos → fonte: ${ev?.properties?.sp_from || '?'} | ${diagPick(ev?.properties)}`);
+  } catch (e) { log('cadeia avaliada falhou: ' + e.message, true); }
+
+  // evaluateFeatures direto sobre a instância bruta do rawSections
+  const raw = getRawSectionFeatures().find((g) => (g.id || g.properties?.id) === id) || f;
+  try {
+    const r = await rpc.invoke('evaluateFeatures', [[raw]]);
+    const list = Array.isArray(r) ? r : (r?.features || (r && typeof r === 'object' ? Object.values(r) : []));
+    log(`evaluateFeatures sobre a instância → ${list.length} feature(s)`);
+    list.slice(0, 25).forEach((g, i) => log(`  ${i + 1}. ${g?.geometry?.type || '—'} | ${diagPick(g?.properties || g)}`));
+  } catch (e) { log('evaluateFeatures falhou: ' + e.message, true); }
+
+  // Definição do bloco
+  const blockId = p.blockId ?? p.block_id ?? p.block ?? p.definitionId ?? p.blockDefinitionId ?? null;
+  if (blockId) {
+    try {
+      const def = await rpc.invoke('getBlock', [blockId]);
+      log(`getBlock(${blockId}) → chaves: ${Object.keys(def || {}).join(', ') || '—'}`);
+      const kids = def?.features || def?.geojson?.features || def?.featureCollection?.features
+        || def?.sections?.features || (Array.isArray(def?.children) ? def.children : []);
+      if (kids.length) {
+        log(`  ${kids.length} feature(s) na definição:`);
+        kids.slice(0, 25).forEach((k, i) => log(`  ${i + 1}. ${k?.geometry?.type || '—'} | ${diagPick(k?.properties)}`));
+      } else {
+        diagDump('  definição (bruta)', def);
+      }
+    } catch (e) { log('getBlock falhou: ' + e.message, true); }
+  } else {
+    log('Nenhum id de bloco reconhecido nas properties — confira as chaves listadas acima.');
+  }
+
+  // Outras features selecionadas (caso o edifício seja um conjunto)
+  feats.slice(1, 12).forEach((g, i) => log(`  selecionado ${i + 2}: ${g.geometry?.type || '—'} | ${diagPick(g.properties)}`));
+  log('══════ FIM ══════');
 };
 
 $('btnInspect').onclick = async () => {
