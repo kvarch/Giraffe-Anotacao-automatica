@@ -920,7 +920,7 @@ main {
 
 <!-- ===================== FOOTER ===================== -->
 <footer class="app-footer">
-  Beta V67 · © 2026 Königsberger Vannucchi
+  Beta V68 · © 2026 Königsberger Vannucchi
 </footer>
 
 <script type="module">
@@ -3655,9 +3655,23 @@ $('btnDiagBlock').onclick = async () => {
   diagDump('chaves ligadas a bloco/repetição', Object.fromEntries(blockKeys.map((k) => [k, p[k]])));
 
   // A mesma cadeia que gera os rótulos
+  let evalMapD = {};
   try {
     const [ev] = await resolveInfoSources([f]);
     log(`cadeia dos rótulos → fonte: ${ev?.properties?.sp_from || '?'} | ${diagPick(ev?.properties)}`);
+    evalMapD = getEvaluatedFeaturesMap();
+    const evOnly = evalMapD[id];
+    if (evOnly) {
+      const ep = evOnly.properties || {};
+      log(`avaliada — TODAS as chaves (${Object.keys(ep).length}): ${Object.keys(ep).join(', ')}`);
+      const nums = Object.entries(ep)
+        .filter(([k, v]) => typeof v === 'number' && /height|elev|top|level|floor|total|count/i.test(k))
+        .map(([k, v]) => `${k}=${v}`);
+      log(`avaliada — numéricas de altura/pavimento: ${nums.join(' ') || 'nenhuma'}`);
+      diagDump('avaliada (completa)', ep);
+    } else {
+      log('A instância não está no mapa de avaliadas do giraffeState.');
+    }
   } catch (e) { log('cadeia avaliada falhou: ' + e.message, true); }
 
   // evaluateFeatures direto sobre a instância bruta do rawSections
@@ -3667,7 +3681,23 @@ $('btnDiagBlock').onclick = async () => {
     const list = Array.isArray(r) ? r : (r?.features || (r && typeof r === 'object' ? Object.values(r) : []));
     log(`evaluateFeatures sobre a instância → ${list.length} feature(s)`);
     list.slice(0, 25).forEach((g, i) => log(`  ${i + 1}. ${g?.geometry?.type || '—'} | ${diagPick(g?.properties || g)}`));
+    if (list[0]) diagDump('  evaluateFeatures[0] (completo)', list[0]);
   } catch (e) { log('evaluateFeatures falhou: ' + e.message, true); }
+
+  // Features avaliadas/brutas que REFERENCIAM esta instância (filhos do bloco)
+  try {
+    const pool = Object.values(evalMapD).concat(getRawSectionFeatures());
+    const linked = [];
+    for (const g of pool) {
+      if (linked.length >= 12) break;
+      const gp = g?.properties || {};
+      const gid = g?.id || gp.id;
+      if (gid === id) continue;
+      if (Object.values(gp).some((v) => v === id)) linked.push(g);
+    }
+    log(`features que referenciam a instância: ${linked.length}`);
+    linked.forEach((g, i) => log(`  ${i + 1}. ${g.geometry?.type || '—'} | ${diagPick(g.properties)} | chaves: ${Object.keys(g.properties || {}).slice(0, 18).join(',')}`));
+  } catch (e) { log('busca de filhos falhou: ' + e.message, true); }
 
   // Definição do bloco
   const blockId = p.blockId ?? p.block_id ?? p.block ?? p.definitionId ?? p.blockDefinitionId ?? null;
@@ -3680,6 +3710,27 @@ $('btnDiagBlock').onclick = async () => {
       if (kids.length) {
         log(`  ${kids.length} feature(s) na definição:`);
         kids.slice(0, 25).forEach((k, i) => log(`  ${i + 1}. ${k?.geometry?.type || '—'} | ${diagPick(k?.properties)}`));
+
+        // Candidatos: a definição não diz qual multiplicador vale — mostra os dois
+        const vals = kids.map((k) => {
+          const kp = k?.properties || {};
+          const l = Number(kp.levels), ff = Number(kp.floorToFloor);
+          return (isFinite(l) && isFinite(ff) && l > 0 && ff > 0) ? { ff, h: l * ff } : null;
+        }).filter(Boolean);
+        if (vals.length) {
+          const reps = Number(p.levels) || 0;
+          const base = Number(evalMapD[id]?.properties?._baseHeight ?? p.baseHeight) || 0;
+          const sea = parseFloat($('seaLevel').value) || 0;
+          log(`candidatos de altura (repetições ${reps}, base ${base.toFixed(2)}, cota ${sea}):`);
+          [...new Set(vals.map((v) => v.ff))].forEach((ff) => {
+            const t = reps * ff;
+            log(`  A) ${reps} × piso a piso ${ff} = corpo ${t.toFixed(2)} → topo ${(base + t).toFixed(2)} | nível do topo ${(base + t + sea).toFixed(2)}`);
+          });
+          [...new Set(vals.map((v) => v.h))].forEach((h) => {
+            const t = reps * h;
+            log(`  B) ${reps} × bloco inteiro ${h.toFixed(2)} = corpo ${t.toFixed(2)} → topo ${(base + t).toFixed(2)} | nível do topo ${(base + t + sea).toFixed(2)}`);
+          });
+        }
       } else {
         diagDump('  definição (bruta)', def);
       }
