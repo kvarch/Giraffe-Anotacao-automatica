@@ -920,7 +920,7 @@ main {
 
 <!-- ===================== FOOTER ===================== -->
 <footer class="app-footer">
-  Beta V68 · © 2026 Königsberger Vannucchi
+  Beta V69 · © 2026 Königsberger Vannucchi
 </footer>
 
 <script type="module">
@@ -1128,7 +1128,120 @@ function getProp(feature, key) {
    getSelectedFeatures retorna features RAW; area/height/name são
    propriedades EVALUATED (calculadas pelo engine) e podem faltar.
    ========================================================= */
+/* =========================================================
+   INSTÂNCIAS DE BLOCO
+   Uma instância de bloco é um PONTO (blockId, levels = repetições,
+   baseHeight). O diagnóstico mostrou que ela não traz altura nenhuma:
+   a altura mora nos POLÍGONOS FILHOS que o engine gera ao avaliar o
+   bloco — e esses filhos herdam o `levels` da instância (64) e o
+   floorToFloor da definição (3,24).
+
+   Dois problemas antigos vinham daí:
+   • getEvaluatedFeaturesMap indexa por id, e todos os filhos têm o id
+     da instância: sobrava um filho qualquer (um "Shaft" de 0,46 m² sem
+     altura), e era ele que alimentava _height e _baseHeight;
+   • evaluateFeatures devolve uma lista de listas (um conjunto de
+     filhos por feature de entrada), que o código antigo ignorava.
+
+   Aqui a instância é avaliada de verdade e a altura é agregada dos
+   filhos. Vale para criação, sincronização, painel e popup, porque o
+   ponto de entrada é o resolvedor compartilhado.
+   ========================================================= */
+function blockIdOf(f) {
+  const p = f?.properties || {};
+  const b = p.blockId || p._blockId;
+  return (typeof b === 'string' && b) ? b : null;
+}
+function isBlockInstance(f) { return !!blockIdOf(f); }
+
+const blockCache = new Map();          // chave -> { t, p: Promise }
+const BLOCK_TTL_MS = 2000;             // várias chamadas na mesma passagem, 1 RPC
+
+function numLoose(v) {
+  if (typeof v === 'number' && isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && isFinite(Number(v.replace(',', '.')))) {
+    return Number(v.replace(',', '.'));
+  }
+  return null;
+}
+
+async function computeBlockHeights(f) {
+  const p = f.properties || {};
+  const id = f.id || p.id;
+  const raw = getRawSectionFeatures().find((g) => (g.id || g.properties?.id) === id) || f;
+
+  let kids = [];
+  try {
+    const r = await rpc.invoke('evaluateFeatures', [[raw]]);
+    const arr = Array.isArray(r) ? r : (r?.features || (r && typeof r === 'object' ? Object.values(r) : []));
+    kids = arr.flat(Infinity).filter((k) => k && k.properties);   // lista de listas
+  } catch (e) { return null; }
+  if (!kids.length) return null;
+
+  // Base da instância: o Giraffe força o bloco inteiro nessa cota
+  const rp = raw.properties || {};
+  const base = numLoose(rp._baseHeight) ?? numLoose(rp.baseHeight)
+    ?? numLoose(p._baseHeight) ?? numLoose(p.baseHeight) ?? 0;
+
+  let body = null, from = null;
+  const ffs = new Set();
+  for (const k of kids) {
+    const kp = k.properties;
+    const ff = numLoose(kp.floorToFloor);
+    if (ff !== null && ff > 0) ffs.add(ff);
+
+    // 1) O que o engine calculou para o filho (inclui escala do bloco)
+    const kb = numLoose(kp._baseHeight), kh = numLoose(kp._height);
+    let bd = null, how = null;
+    if (kh !== null && kb !== null && kh - kb > 1e-6) { bd = kh - kb; how = 'engine (_height dos filhos)'; }
+    else {
+      // 2) Pavimentos × piso a piso do filho (levels já vem propagado da instância)
+      const hh = numLoose(kp.height), lv = numLoose(kp.levels);
+      if (hh !== null && hh > 0) { bd = hh; how = 'height dos filhos'; }
+      else if (lv !== null && ff !== null && lv > 0 && ff > 0) { bd = lv * ff; how = 'pavimentos × piso a piso dos filhos'; }
+    }
+    if (bd !== null && (body === null || bd > body)) { body = bd; from = how; }
+  }
+  if (body === null) return null;
+
+  return {
+    base, body, top: base + body, from,
+    ff: ffs.size === 1 ? [...ffs][0] : null,
+    kids: kids.length,
+  };
+}
+
+function blockHeights(f) {
+  const p = f.properties || {};
+  const key = [f.id || p.id, blockIdOf(f), p.levels, p.baseHeight, p._baseHeight, p.scale].join('|');
+  const hit = blockCache.get(key);
+  if (hit && Date.now() - hit.t < BLOCK_TTL_MS) return hit.p;
+  const pr = computeBlockHeights(f);
+  blockCache.set(key, { t: Date.now(), p: pr });
+  if (blockCache.size > 200) blockCache.delete(blockCache.keys().next().value);
+  return pr;
+}
+
+// Devolve a feature com as cotas do bloco sobrepostas; as demais, inalteradas
+async function withBlockHeights(feature) {
+  if (!isBlockInstance(feature)) return feature;
+  const bh = await blockHeights(feature);
+  if (!bh) return feature;
+  const p = feature.properties || {};
+  return {
+    ...feature,
+    properties: {
+      ...p,
+      _baseHeight: bh.base,
+      _height: bh.top,
+      ...(p.floorToFloor === undefined && bh.ff !== null ? { floorToFloor: bh.ff } : {}),
+      sp_block_from: bh.from,
+    },
+  };
+}
+
 async function resolveProps(feature, keys) {
+  feature = await withBlockHeights(feature);   // instância de bloco: soma dos filhos
   const p = feature.properties || {};
   const out = {};
 
@@ -2706,8 +2819,13 @@ async function updatePoints(auto = false, scope = 'all') {
   for (const pt of points) {
     const srcId = pt.properties.sp_source;
     const propKeys = useAppProps ? appPropKeys : (pt.properties.sp_props || []);
-    const src = srcId ? resolveSrc(srcId) : null;
-    const srcIsEvaluated = !!(evalMap[srcId] || selMap[srcId]);
+    // Instância de bloco: o mapa de avaliadas guarda um filho qualquer sob o
+    // mesmo id (ponto e centróide errados); usa-se a instância bruta, e as
+    // cotas vêm da agregação dos filhos dentro de resolveProps.
+    const rawInst = srcId ? byId[srcId] : null;
+    const isBlockSrc = !!(rawInst && isBlockInstance(rawInst));
+    const src = isBlockSrc ? rawInst : (srcId ? resolveSrc(srcId) : null);
+    const srcIsEvaluated = isBlockSrc || !!(evalMap[srcId] || selMap[srcId]);
 
     if (!src) {
       orphans++;
@@ -3868,6 +3986,10 @@ async function resolveInfoSources(selFeats) {
   return selFeats.map((sel) => {
     const id = sel.id || sel.properties?.id;
     const ev = id ? evalMap[id] : null;
+    if (isBlockInstance(sel)) {
+      // o "avaliado" sob este id é um filho do bloco, não a instância
+      return { ...sel, properties: { ...(sel.properties || {}), sp_from: 'bloco (filhos avaliados)' } };
+    }
     if (!ev) {
       return { ...sel, properties: { ...(sel.properties || {}), sp_from: 'seleção (não avaliada)' } };
     }
